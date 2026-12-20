@@ -1,7 +1,7 @@
 // Teste: D1 simulado sobre o SQLite do Node e API da Riot falsa. Rode: node teste.mjs
 import assert from 'node:assert';
 import { DatabaseSync } from 'node:sqlite';
-import worker, { coletar, consultar, paginaDe, linhasDaPartida } from './src/index.js';
+import worker, { coletar, consultar, consultarItens, paginaDe, linhasDaPartida } from './src/index.js';
 
 function d1() {
   const s = new DatabaseSync(':memory:');
@@ -17,6 +17,7 @@ function d1() {
 
 const jogador = (puuid, campeao, rota, win, keystone = 8112) => ({
   puuid, riotIdGameName: puuid.toUpperCase(), riotIdTagline: 'BR1', championId: campeao, teamPosition: rota, win,
+  item0: 3078, item1: 1036, item2: 6333, item3: 0, // 1036 é componente: fica fora da build
   perks: { statPerks: { offense: 5008, flex: 5008, defense: 5011 },
     styles: [{ description: 'primaryStyle', style: 8100, selections: [keystone, 8126, 8138, 8135].map(perk => ({ perk })) },
              { description: 'subStyle', style: 8200, selections: [8226, 8210].map(perk => ({ perk })) }] } });
@@ -42,6 +43,8 @@ globalThis.fetch = async url => {
 };
 const ids = Array.from({ length: 10 }, (_, i) => 'BR1_' + i);
 respostas = [
+  ['/api/versions.json', ['16.24.1', '16.23.1']],
+  ['/16.23.1/data/en_US/item.json', { data: { 3078: { maps: { 11: true }, from: [1036] }, 6333: { maps: { 11: true }, from: [1036] }, 1036: { maps: { 11: true }, into: [3078] } } }],
   ['/accounts/by-riot-id/Pro%20Player/BR1', { puuid: 'pp' }],
   ['challengerleagues', { tier: 'CHALLENGER', entries: [{ puuid: 'p1', leaguePoints: 900 }, { puuid: 'p2', leaguePoints: 1200 }] }],
   ['/by-puuid/pp/', ['BR1_P1', 'BR1_P2']],
@@ -53,9 +56,15 @@ const env = { DB: d1(), RIOT_KEY: 'chave-falsa', PARTIDAS_POR_RODADA: '4' };
 const PROS = [{ riotId: 'Pro Player#BR1', time: 'LOUD' }];
 // rodadas 1-2: mono (p2, mais PDL); 3: p1 (nada novo); 4: Grão-Mestre dá 404 e é pulado; 5: vez do pro
 for (let i = 0; i < 5; i++) await coletar(env, PROS);
-assert.ok(pedidos.every(u => u.startsWith('https://br1.api.riotgames.com') || u.startsWith('https://americas.api.riotgames.com')));
+assert.ok(pedidos.every(u => /^https:\/\/(br1|americas)\.api\.riotgames\.com|^https:\/\/ddragon\.leagueoflegends\.com/.test(u)));
 assert.ok(pedidos.find(u => u.includes('/by-puuid/')).includes('/by-puuid/p2/'), 'visita primeiro quem tem mais PDL');
 assert.strictEqual(await env.DB.prepare('SELECT COUNT(*) AS n FROM feitas').first('n'), 12, '10 do mono + 2 do pro (5ª rodada)');
+
+assert.strictEqual(pedidos.filter(u => u.includes('item.json')).length, 1, 'Data Dragon só uma vez por patch');
+const it = await consultarItens(env.DB, 103, 'MIDDLE');
+assert.strictEqual(it.total, 24);
+assert.deepStrictEqual(it.passos.map(p => p.map(c => c.item)), [[3078], [6333]]);
+assert.deepStrictEqual([it.passos[0][0].jogos, it.passos[0][0].vitorias], [24, 12]);
 
 let r = await consultar(env.DB, 103, 'MIDDLE');
 assert.deepStrictEqual(r.patches, ['16.23']);
@@ -103,5 +112,8 @@ const corpo = await resp.json();
 assert.strictEqual(corpo.total, 24);
 assert.strictEqual(corpo.monos[0].nome, 'P2#BR1');
 assert.strictEqual((await worker.fetch(new Request('https://x/runas?campeao=abc'), env)).status, 400);
+const itens = await (await worker.fetch(new Request('https://x/itens?campeao=103&rota=MIDDLE'), env)).json();
+assert.strictEqual(itens.passos[0][0].item, 3078);
+assert.strictEqual((await worker.fetch(new Request('https://x/itens?campeao=103&rota=XX'), env)).status, 400);
 assert.strictEqual((await worker.fetch(new Request('https://x/runas?campeao=103&rota=XX'), env)).status, 400);
 console.log('ok');
