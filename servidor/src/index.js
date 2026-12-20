@@ -1,6 +1,7 @@
 // Coletor de runas do BR: lê partidas ranqueadas Solo/Duo de Esmeralda para cima na API da Riot e conta jogos e
 // vitórias por página de runas (campeão + rota + patch). Também guarda, para cada jogador visitado, com quais
 // campeões e runas ele joga (para achar os monos) e acompanha a lista de pros de pros.js. O AutoPick consulta GET /runas.
+// Guarda também a build (itens completos na ordem) de cada jogador; o LoL Coach consulta GET /itens.
 import PROS from './pros.js';
 
 const PLATAFORMA = 'https://br1.api.riotgames.com';
@@ -21,6 +22,8 @@ const ESQUEMA = [
   'CREATE TABLE IF NOT EXISTS runas (patch TEXT, campeao INTEGER, rota TEXT, pagina TEXT, jogos INTEGER NOT NULL, vitorias INTEGER NOT NULL, PRIMARY KEY (patch, campeao, rota, pagina)) WITHOUT ROWID',
   'CREATE TABLE IF NOT EXISTS perfis (puuid TEXT PRIMARY KEY, nome TEXT, tier TEXT, pdl INTEGER, pro TEXT, jogos INTEGER NOT NULL DEFAULT 0, visto INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID',
   'CREATE TABLE IF NOT EXISTS jogador_campeao (campeao INTEGER, puuid TEXT, pagina TEXT, jogos INTEGER NOT NULL, vitorias INTEGER NOT NULL, PRIMARY KEY (campeao, puuid, pagina)) WITHOUT ROWID',
+  // uma linha por build ("3078,3071,6333"), não uma por item: 1 gravação por jogador em vez de ~4
+  'CREATE TABLE IF NOT EXISTS builds (patch TEXT, campeao INTEGER, rota TEXT, itens TEXT, jogos INTEGER NOT NULL, vitorias INTEGER NOT NULL, PRIMARY KEY (patch, campeao, rota, itens)) WITHOUT ROWID',
   // tabelas da versão anterior (gravavam demais)
   'DROP TABLE IF EXISTS stats', 'DROP TABLE IF EXISTS jogadores', 'DROP TABLE IF EXISTS fila',
 ];
@@ -46,6 +49,9 @@ export function linhasDaPartida(m) {
     .map(p => ({
       patch, campeao: p.championId, rota: p.teamPosition, pagina: paginaDe(p), vitoria: p.win ? 1 : 0, puuid: p.puuid,
       nome: p.riotIdGameName ? `${p.riotIdGameName}#${p.riotIdTagline || ''}` : null,
+      // shortcut: a ordem dos espaços do inventário final vale como ordem de compra (a timeline teria a ordem real,
+      // mas é um pedido e um JSON enorme a mais por partida); troque se a ordem sair estranha
+      itens: [p.item0, p.item1, p.item2, p.item3, p.item4, p.item5].filter(x => Number.isInteger(x) && x > 0),
     }))
     .filter(l => l.pagina && ROTAS.includes(l.rota) && /^\d+\.\d+$/.test(l.patch));
 }
@@ -57,6 +63,23 @@ async function riot(env, url) {
   if (r.status === 429) throw new Error(LIMITE); // estourou o limite da chave: para e tenta no próximo minuto
   if (!r.ok) { const e = new Error('Riot respondeu ' + r.status); e.status = r.status; throw e; }
   return r.json();
+}
+
+// Itens completos do patch (Data Dragon): itens finais do Summoner's Rift com receita, a mesma regra do LoL Coach.
+// Fica em meta e só é buscado de novo quando o patch muda; se o Data Dragon falhar, a partida fica sem build.
+export async function itensCompletos(meta, patch) {
+  if (meta.itens?.patch === patch) return new Set(meta.itens.ids);
+  try {
+    const DD = 'https://ddragon.leagueoflegends.com';
+    const versoes = await (await fetch(`${DD}/api/versions.json`)).json();
+    // shortcut: no começo do patch o Data Dragon pode não ter a versão nova; usa a última e não busca de novo nesse patch
+    const v = versoes.find(x => x.startsWith(patch + '.')) || versoes[0];
+    const { data } = await (await fetch(`${DD}/cdn/${v}/data/en_US/item.json`)).json();
+    const ids = Object.entries(data).filter(([, it]) => it.maps?.['11'] && it.gold?.purchasable !== false && it.inStore !== false &&
+      !it.requiredChampion && !it.requiredAlly && !it.into?.length && it.from?.length).map(([id]) => Number(id));
+    meta.itens = { patch, ids };
+    return new Set(ids);
+  } catch { return null; }
 }
 
 // Pros de pros.js: acha a conta de um por rodada (account-v1) e marca em perfis.
@@ -146,6 +169,13 @@ export async function coletar(env, pros = PROS) {
           'INSERT INTO runas (patch, campeao, rota, pagina, jogos, vitorias) VALUES (?, ?, ?, ?, 1, ?) ' +
           'ON CONFLICT (patch, campeao, rota, pagina) DO UPDATE SET jogos = jogos + 1, vitorias = vitorias + excluded.vitorias')
           .bind(l.patch, l.campeao, l.rota, l.pagina, l.vitoria)));
+        const completos = linhas.length ? await itensCompletos(meta, linhas[0].patch) : null;
+        if (completos) for (const l of linhas) {
+          const build = l.itens.filter(x => completos.has(x)).join(',');
+          if (build) ops.push(db.prepare('INSERT INTO builds (patch, campeao, rota, itens, jogos, vitorias) VALUES (?, ?, ?, ?, 1, ?) ' +
+            'ON CONFLICT (patch, campeao, rota, itens) DO UPDATE SET jogos = jogos + 1, vitorias = vitorias + excluded.vitorias')
+            .bind(l.patch, l.campeao, l.rota, build, l.vitoria));
+        }
         const dele = linhas.find(l => l.puuid === item.p);
         if (dele) ops.push(
           db.prepare('INSERT INTO jogador_campeao (campeao, puuid, pagina, jogos, vitorias) VALUES (?, ?, ?, 1, ?) ' +
@@ -202,14 +232,35 @@ export async function consultar(db, campeao, rota) {
   return { patches, total, paginas: results.map(r => ({ ...decodificar(r.pagina), jogos: r.jogos, vitorias: r.vitorias })), monos, pros };
 }
 
+// Itens mais comprados em cada passo da build (1º item completo, 2º, 3º…), nos dois patches mais novos.
+export async function consultarItens(db, campeao, rota) {
+  const patches = await patchesRecentes(db);
+  if (!patches.length) return { patches, total: 0, passos: [] };
+  const filtro = `campeao = ? AND patch IN (${patches.map(() => '?').join(',')})` + (rota ? ' AND rota = ?' : '');
+  const { results } = await db.prepare(`SELECT itens, jogos, vitorias FROM builds WHERE ${filtro}`)
+    .bind(campeao, ...patches, ...(rota ? [rota] : [])).all();
+  const passos = [];
+  let total = 0;
+  for (const b of results) {
+    total += b.jogos;
+    b.itens.split(',').forEach((item, i) => {
+      const passo = passos[i] = passos[i] || new Map();
+      const c = passo.get(item) || { item: Number(item), jogos: 0, vitorias: 0 };
+      c.jogos += b.jogos; c.vitorias += b.vitorias;
+      passo.set(item, c);
+    });
+  }
+  return { patches, total, passos: passos.map(p => [...p.values()].filter(c => c.jogos >= 3).sort((a, b) => b.jogos - a.jogos).slice(0, 8)) };
+}
+
 export default {
   async fetch(req, env) {
     const u = new URL(req.url), db = env.DB;
     await criarEsquema(db);
-    if (u.pathname === '/runas') {
+    if (u.pathname === '/runas' || u.pathname === '/itens') {
       const campeao = Number(u.searchParams.get('campeao')), rota = (u.searchParams.get('rota') || '').toUpperCase();
       if (!Number.isInteger(campeao) || campeao <= 0 || (rota && !ROTAS.includes(rota))) return json({ erro: 'use ?campeao=<id numérico>&rota=TOP|JUNGLE|MIDDLE|BOTTOM|UTILITY' }, 400);
-      return json(await consultar(db, campeao, rota), 200, 600);
+      return json(await (u.pathname === '/runas' ? consultar : consultarItens)(db, campeao, rota), 200, 600);
     }
     if (u.pathname === '/') {
       const um = q => db.prepare(q).first('n');
